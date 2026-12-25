@@ -1,0 +1,19 @@
+state_dir = ".idle-supervisor"
+interval = 1
+stop_timeout = 5
+
+[liveness]
+heartbeat_interval = 5
+idle_grace = 120
+stale_timeout = 30
+
+[backoff]
+base_delay = 1
+max_delay = 60
+max_restarts = 5
+window = 60
+
+[[services]]
+name = "worker-a"
+command = ["{python}", "-m", "idle_aware_supervisor.demo_worker"]
+heartbeat_file = ".idle-supervisor/worker-a.json"

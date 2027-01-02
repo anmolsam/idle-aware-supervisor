@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "idle-aware-supervisor"
-version = "0.1.0"
+version = "0.1.1"
 description = "Supervise quiet workers with explicit heartbeats and bounded restarts."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -12,6 +12,9 @@ license = "MIT"
 license-files = ["LICENSE"]
 authors = [{name = "idle-aware-supervisor contributors"}]
 dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff", "mypy"]
 
 [project.scripts]
 idle-supervisor = "idle_aware_supervisor.cli:main"

@@ -163,6 +163,112 @@ time.sleep(10)
             assert row.last_exit_code == -signal.SIGKILL
 
 
+@pytest.mark.skipif(os.name != "posix", reason="uses POSIX process groups and file locks")
+@pytest.mark.parametrize("mode", ["crash", "graceful", "stubborn"])
+def test_helper_cannot_outlive_its_worker_group(tmp_path: Path, mode: str) -> None:
+    import fcntl
+
+    (tmp_path / "helper.py").write_text("""
+import fcntl, signal, sys, time
+from pathlib import Path
+
+def stop(signum, frame):
+    Path("received-term").touch()
+    if sys.argv[1] == "graceful":
+        time.sleep(0.05)
+        Path("flushed").touch()
+        raise SystemExit(0)
+
+signal.signal(signal.SIGTERM, stop)
+with open("queue.lock", "w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    print("ready", flush=True)
+    time.sleep(8)
+""")
+    worker = """
+import fcntl, json, subprocess, sys, time
+from pathlib import Path
+if Path("queue.lock").exists():
+    with open("queue.lock") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        Path("replacement-acquired-lock").touch()
+else:
+    helper = subprocess.Popen(
+        [sys.executable, "helper.py", sys.argv[1]],
+        stdout=subprocess.PIPE,
+        stderr=None if sys.argv[1] == "stubborn" else subprocess.DEVNULL,
+    )
+    assert helper.stdout.readline().strip() == b"ready"
+    if sys.argv[1] == "crash":
+        raise SystemExit(7)
+Path("ready.json").write_text(json.dumps(dict(timestamp=time.time(), state="working")))
+time.sleep(8)
+"""
+    config = load_config(
+        config_file(
+            tmp_path,
+            {
+                "name": "consumer",
+                "command": ["{python}", "-c", worker, mode],
+                "heartbeat_file": "ready.json",
+            },
+            interval=0.01,
+            stop_timeout=0.5,
+            backoff={"base_delay": 0, "max_restarts": 1},
+        )
+    )
+
+    def observe(message: str) -> None:
+        if " active " in message or "limit reached" in message:
+            supervisor.request_stop()
+
+    supervisor = Supervisor(config, emit=observe)
+    started = time.monotonic()
+    supervisor.run(duration=4)
+    elapsed = time.monotonic() - started
+    row = read_status(config.database)["consumer"]
+    assert row.last_exit_code == -signal.SIGTERM
+    assert row.restart_count == row.consecutive_failures == int(mode == "crash")
+    if mode == "crash":
+        assert (tmp_path / "replacement-acquired-lock").exists()
+    else:
+        assert (tmp_path / "received-term").exists()
+        assert (tmp_path / "flushed").exists() == (mode == "graceful")
+    if mode == "stubborn":
+        # The helper kept stderr open through the grace period after the leader died.
+        assert row.run_duration is not None
+        assert elapsed - row.run_duration > config.stop_timeout / 2
+    with (tmp_path / "queue.lock").open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses POSIX process groups")
+def test_reused_leader_pid_does_not_target_another_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = load_config(
+        config_file(
+            tmp_path,
+            {"name": "consumer", "command": ["{python}", "-S", "-c", "raise SystemExit(7)"]},
+            interval=0.01,
+        )
+    )
+
+    def unexpected_signal(pid: int, sig: int) -> None:
+        pytest.fail(f"sent signal {sig} to reused group {pid}")
+
+    monkeypatch.setattr("idle_aware_supervisor.supervisor.pid_is_alive", lambda pid: True)
+    monkeypatch.setattr(os, "killpg", unexpected_signal)
+
+    def observe(message: str) -> None:
+        if "dead (exit 7)" in message:
+            supervisor.request_stop()
+
+    supervisor = Supervisor(config, emit=observe)
+    supervisor.run(duration=4)
+    assert read_status(config.database)["consumer"].consecutive_failures == 1
+
+
 @pytest.mark.skipif(os.name != "posix", reason="uses POSIX process signals")
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
 def test_live_waiting_worker_and_signal_cleanup(tmp_path: Path, sig: signal.Signals) -> None:

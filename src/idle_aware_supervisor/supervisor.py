@@ -85,6 +85,7 @@ class _ChildMonitor:
         self._process = process
         self._buffer = b""
         self._ended: tuple[float, float] | None = None
+        self._polled_exit: tuple[float, float] | None = None
         self._thread = threading.Thread(target=self._drain, daemon=True)
         self._thread.start()
 
@@ -98,9 +99,15 @@ class _ChildMonitor:
         self._process.wait()
         self._ended = time.monotonic(), time.time()
 
+    def exited(self) -> bool:
+        # Helpers can keep stderr open well beyond the leader's exit.
+        if self._polled_exit is None and self._process.poll() is not None:
+            self._polled_exit = time.monotonic(), time.time()
+        return self._polled_exit is not None
+
     def collect(self) -> tuple[int, float, float, str]:
         code = self._process.wait()
-        observed = time.monotonic(), time.time()
+        observed = self._polled_exit or (time.monotonic(), time.time())
         # A descendant could still hold the pipe after the worker exits.
         self._thread.join(timeout=0.25)
         ended, exited_at = min(observed, self._ended or observed)
@@ -116,18 +123,33 @@ class _Child:
     monitor: _ChildMonitor
     status: tuple[State, str] | None = None
 
-    def stop(self, *, force: bool = False) -> None:
-        if self.process.poll() is not None:
-            return
+    def _signal_group(self, sig: int) -> bool:
+        # A group can outlive its leader. A live PID after reaping means reuse.
+        pid = self.process.pid
+        if self.monitor.exited() and pid_is_alive(pid):
+            return False
         try:
-            if sys.platform != "win32":
-                os.killpg(self.process.pid, signal.SIGKILL if force else signal.SIGTERM)
-            elif force:
+            os.killpg(pid, sig)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            # On macOS a group containing only zombies can report EPERM.
+            if sys.platform == "darwin" and self.monitor.exited():
+                return False
+            raise
+        return True
+
+    def has_processes(self) -> bool:
+        return not self.monitor.exited() or (sys.platform != "win32" and self._signal_group(0))
+
+    def stop(self, *, force: bool = False) -> None:
+        if sys.platform != "win32":
+            self._signal_group(signal.SIGKILL if force else signal.SIGTERM)
+        elif not self.monitor.exited():
+            if force:
                 self.process.kill()
             else:
                 self.process.terminate()
-        except ProcessLookupError:
-            pass
 
     def remove_pid(self) -> None:
         path = self.config.pid_file
@@ -228,7 +250,9 @@ class Supervisor:
             if child is None:
                 self._start(service, ledger)
                 continue
-            if child.process.poll() is not None:
+            if child.monitor.exited():
+                # Don't let helpers from a failed run overlap its replacement.
+                child.stop(force=True)
                 self._finish(child, ledger, intentional=False)
                 continue
             report = inspect_service(service, managed=child.record)
@@ -240,18 +264,20 @@ class Supervisor:
 
     def _shutdown(self, ledger: HealthLedger) -> None:
         deadline = time.monotonic() + self.config.stop_timeout
-        running = {
-            name for name, child in self._children.items() if child.process.poll() is None
-        }
-        for name in running:
-            self._children[name].stop()
+        running = {name for name, child in self._children.items() if not child.monitor.exited()}
         children = list(self._children.values())
         for child in children:
-            try:
-                child.process.wait(timeout=max(0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                child.stop(force=True)
-                child.process.wait()
+            child.stop()
+        pending = children
+        while pending:
+            pending = [child for child in pending if child.has_processes()]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if pending:
+                time.sleep(min(0.01, remaining))
+        for child in pending:
+            child.stop(force=True)
         for child in children:
             self._finish(child, ledger, intentional=child.config.name in running)
 

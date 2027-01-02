@@ -226,9 +226,59 @@ characters after common credential redaction are persisted. Redaction is best
 effort. Worker stdout is discarded.
 
 SIGTERM, SIGINT, and bounded runs stop children, wait up to `stop_timeout` in
-total, and force-stop stragglers. POSIX runs use a separate process group per
-worker and an exclusive lock per state directory. A live PID file prevents an
-accidental second launch.
+total, and force-stop stragglers. POSIX runs use an exclusive lock per state
+directory. A live PID file prevents an accidental second launch.
+
+### Workers that start helpers
+
+On POSIX each worker has its own process group. On shutdown the supervisor
+sends SIGTERM to the whole group. Helpers can finish cleanup even if the worker
+exits first. At the shared `stop_timeout` deadline, the supervisor sends SIGKILL
+to any remaining group members. If a worker exits unexpectedly during polling,
+the supervisor sends SIGKILL to its remaining group before restarting the worker.
+This keeps an old helper from competing with the replacement for the same work.
+
+Try this in an activated environment on POSIX. The worker forks a helper that
+holds a queue lock and ignores SIGTERM. After the bounded run, the final command
+should print `Queue lock released` without waiting for the 30-second sleep.
+
+```sh
+(
+  set -e
+  demo=$(mktemp -d)
+  cd "$demo"
+  cat > supervisor.json <<'JSON'
+{
+  "stop_timeout": 0.25,
+  "services": [{"name": "consumer", "command": ["{python}", "consumer.py"]}]
+}
+JSON
+  cat > consumer.py <<'PY'
+import fcntl
+import os
+import signal
+import time
+
+if os.fork() == 0:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    lock = open("queue.lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+time.sleep(30)
+PY
+  idle-supervisor run --duration 1
+  python - <<'PY'
+import fcntl
+
+with open("queue.lock") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    print("Queue lock released")
+PY
+)
+```
+
+Keep helpers in the worker's process group. Helpers that start a new session
+or move to another group escape group cleanup. On Windows the supervisor stops
+only the direct child.
 
 ## Output budget
 
@@ -281,7 +331,7 @@ health records.
 ```sh
 python -m venv .venv
 . .venv/bin/activate
-python -m pip install -e . pytest ruff mypy
+python -m pip install -e '.[dev]'
 idle-supervisor --help
 pytest -q
 ruff check .
